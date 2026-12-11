@@ -6,6 +6,7 @@ flame spread trajectory modeling, resource dispatch, and human-in-the-loop copil
 """
 
 import os
+import html
 import json
 import time
 import math
@@ -23,6 +24,11 @@ from folium import plugins
 from dotenv import load_dotenv
 import streamlit as st
 import socket
+
+try:
+    from streamlit_autorefresh import st_autorefresh
+except Exception:
+    st_autorefresh = None
 
 # Force IPv4 socket resolution for guaranteed Gmail SMTP handshake
 try:
@@ -377,37 +383,59 @@ html, body, [class*="css"] {
 # -------------------------------------------------------------------------
 # Load ML Models & Artifacts
 # -------------------------------------------------------------------------
+def _resolve_model_path(raw_path, default_filename):
+    if raw_path and os.path.exists(raw_path):
+        return raw_path
+    if raw_path:
+        candidate = os.path.join(MODELS_DIR, os.path.basename(raw_path))
+        if os.path.exists(candidate):
+            return candidate
+    fallback = os.path.join(MODELS_DIR, default_filename)
+    return fallback if os.path.exists(fallback) else None
+
+
 @st.cache_resource
 def load_ml_pipeline():
     if not os.path.exists(ARTIFACT_PATH):
-        return None, None, None, None, None
-    
+        return {}, None, None, None, None
+
     with open(ARTIFACT_PATH, "r") as f:
         artifact = json.load(f)
-        
+
     model_names = artifact["model_names"]
     features = artifact["features"]
     artifact_type = artifact.get("type", "stacking")
-    
+
     weights, meta_model, meta_scaler = None, None, None
     if artifact_type == "weighted":
         weights = np.array(artifact["weights"], dtype=float)
     elif artifact_type == "stacking":
-        meta_path = artifact.get("meta_model_path", os.path.join(MODELS_DIR, "meta_clf_logreg.pkl"))
-        scaler_path = artifact.get("meta_scaler_path", os.path.join(MODELS_DIR, "meta_scaler.pkl"))
-        if os.path.exists(meta_path):
-            meta_model = joblib.load(meta_path)
-        if os.path.exists(scaler_path):
-            meta_scaler = joblib.load(scaler_path)
-            
+        meta_path = _resolve_model_path(artifact.get("meta_model_path"), "meta_clf_logreg.pkl")
+        scaler_path = _resolve_model_path(artifact.get("meta_scaler_path"), "meta_scaler.pkl")
+        if meta_path:
+            try:
+                meta_model = joblib.load(meta_path)
+            except Exception as e:
+                print(f"[load_ml_pipeline] Failed to load meta_model ({meta_path}): {e}")
+                meta_model = None
+        if scaler_path:
+            try:
+                meta_scaler = joblib.load(scaler_path)
+            except Exception as e:
+                print(f"[load_ml_pipeline] Failed to load meta_scaler ({scaler_path}): {e}")
+                meta_scaler = None
+
     base_models = {}
     for n in model_names:
         p_calib = os.path.join(MODELS_DIR, f"{n}_calibrated.pkl")
         p_raw = os.path.join(MODELS_DIR, f"{n}.pkl")
         target_p = p_calib if os.path.exists(p_calib) else p_raw
         if os.path.exists(target_p):
-            base_models[n] = joblib.load(target_p)
-            
+            try:
+                base_models[n] = joblib.load(target_p)
+            except Exception as e:
+                print(f"[load_ml_pipeline] Failed to load base model {n} ({target_p}): {e}")
+
     return base_models, meta_model, meta_scaler, weights, features
 
 
@@ -433,31 +461,37 @@ def load_regions_and_history():
     return gdf, hist_latest, df
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_owm_center_weather(api_key):
+    if not api_key or len(api_key.strip()) <= 10:
+        return None
+    try:
+        res = requests.get(
+            "https://api.openweathermap.org/data/2.5/weather",
+            params={"lat": DEFAULT_CENTER[0], "lon": DEFAULT_CENTER[1], "appid": api_key.strip(), "units": "metric"},
+            timeout=2.0
+        )
+        if res.status_code == 200:
+            j = res.json()
+            return {
+                "temp": float(j["main"]["temp"]),
+                "humidity": float(j["main"]["humidity"]),
+                "wind_speed": float(j["wind"].get("speed", 12.0)),
+                "wind_deg": float(j["wind"].get("deg", 240.0)),
+                "precip": sum(float(v) for v in j.get("rain", {}).values()) if "rain" in j else 0.0
+            }
+    except Exception:
+        return None
+    return None
+
+
 def fetch_live_or_fallback_weather(gdf, hist_latest, df_full):
     weather_dict = {}
     last_quarter = df_full["quarter"].max()
     df_q = df_full[df_full["quarter"] == last_quarter].set_index("cell_id")
-    
-    # Fast single regional fetch for Kelowna center
-    center_live = None
-    if OWM_API_KEY and len(OWM_API_KEY.strip()) > 10:
-        try:
-            res = requests.get(
-                "https://api.openweathermap.org/data/2.5/weather",
-                params={"lat": DEFAULT_CENTER[0], "lon": DEFAULT_CENTER[1], "appid": OWM_API_KEY, "units": "metric"},
-                timeout=1.5
-            )
-            if res.status_code == 200:
-                j = res.json()
-                center_live = {
-                    "temp": float(j["main"]["temp"]),
-                    "humidity": float(j["main"]["humidity"]),
-                    "wind_speed": float(j["wind"].get("speed", 12.0)),
-                    "wind_deg": float(j["wind"].get("deg", 240.0)),
-                    "precip": sum(float(v) for v in j.get("rain", {}).values()) if "rain" in j else 0.0
-                }
-        except Exception:
-            center_live = None
+
+    # Fast cached regional fetch for Kelowna center
+    center_live = fetch_owm_center_weather(OWM_API_KEY)
 
     for _, r in gdf.iterrows():
         rid = int(r["region_id"]) if "region_id" in r else (int(r.name) + 1)
@@ -500,6 +534,12 @@ st.sidebar.markdown("### 🎛️ Operations Command & Control")
 auto_loop = st.sidebar.checkbox("Autonomous Agent Loop", value=True)
 refresh_clicked = st.sidebar.button("🔄 Force Multi-Agent Telemetry Scan")
 
+if refresh_clicked:
+    fetch_owm_center_weather.clear()
+
+if auto_loop and st_autorefresh is not None:
+    st_autorefresh(interval=300000, key="agentic_autorefresh_timer")
+
 st.sidebar.markdown("---")
 st.sidebar.markdown("### 🚨 Emergency Notification & Siren")
 sound_alarm_opt = st.sidebar.checkbox("🔊 Sound Alarm on High Threat", value=True)
@@ -520,19 +560,19 @@ send_email_opt = st.sidebar.checkbox("📧 Send Autonomous Alerts to Target", va
 
 c_m1, c_m2 = st.sidebar.columns([1, 1])
 with c_m1:
-    if st.button("📨 Send Test Alert", use_container_width=True):
+    if st.button("📨 Send Test Alert", width="stretch"):
         ok, msg = send_agentic_email_alert(14, 0.94, severity="CRITICAL", details="[MANUAL TEST ALERT INITIATED BY COMMANDER]", target_override=active_recipient)
         if ok:
             st.sidebar.success(msg)
         else:
             st.sidebar.error(msg)
 with c_m2:
-    if st.button("🚨 Test Siren", use_container_width=True):
+    if st.button("🚨 Test Siren", width="stretch"):
         play_alarm()
         st.sidebar.info("Playing siren audio...")
 
 # Save to .env button so changes persist permanently
-if st.sidebar.button("💾 Save Email to .env permanently", use_container_width=True):
+if st.sidebar.button("💾 Save Email to .env permanently", width="stretch"):
     try:
         env_lines = []
         if os.path.exists(".env"):
@@ -617,18 +657,19 @@ X_df = pd.DataFrame(telemetry_records).set_index("region_id")
 
 # Run ML Stacking
 ml_probabilities = {}
-if base_models:
+if base_models and FEATURES:
     try:
         model_names = list(base_models.keys())
-        probs_mat = np.column_stack([base_models[n].predict_proba(X_df[FEATURES].values)[:, 1] for n in model_names])
-        if meta_model is not None and meta_scaler is not None:
+        X_feat = X_df[FEATURES].replace([np.inf, -np.inf], 0.0).fillna(0.0).values
+        probs_mat = np.column_stack([base_models[n].predict_proba(X_feat)[:, 1] for n in model_names])
+        if meta_model is not None and meta_scaler is not None and len(model_names) == meta_scaler.n_features_in_:
             final_probs = meta_model.predict_proba(meta_scaler.transform(probs_mat))[:, 1]
-        elif weights is not None:
+        elif weights is not None and len(weights) == len(model_names):
             final_probs = probs_mat.dot(weights)
         else:
             final_probs = probs_mat.mean(axis=1)
         ml_probabilities = {int(rid): float(p) for rid, p in zip(X_df.index, final_probs)}
-    except Exception as e:
+    except Exception:
         ml_probabilities = {
             int(r["region_id"]): min(0.95, max(0.05, (r["temperature"] / 40.0) * (r["wind_speed"] / 20.0)))
             for r in telemetry_records
@@ -640,8 +681,6 @@ else:
 # -------------------------------------------------------------------------
 # Run Autonomous Agent Cycle
 # -------------------------------------------------------------------------
-agent_system.dispatcher.active_dispatches.clear()
-agent_system.dispatcher.active_evacuations.clear()
 cycle_report = agent_system.run_autonomous_cycle(telemetry_records, ml_probabilities)
 
 # Trigger Alarm & Email Dispatch on Critical Anomaly Detection
@@ -787,22 +826,28 @@ with tab_map:
             telemetry = agent_system.sentinel.telemetry_cache.get(rid)
             fill_col = get_color(prob)
             
+            t_sev = telemetry.severity if telemetry else "UNKNOWN"
+            t_temp = f"{telemetry.temperature:.1f}" if telemetry else "N/A"
+            t_hum = f"{telemetry.relative_humidity:.0f}" if telemetry else "N/A"
+            t_wind = f"{telemetry.wind_speed*3.6:.1f}" if telemetry else "N/A"
+            t_wdir = f"{telemetry.wind_direction:.0f}" if telemetry else "N/A"
+            t_precip = f"{telemetry.precipitation:.1f}" if telemetry else "N/A"
             popup_html = f"""
             <div style='font-family:Inter, Arial, sans-serif; width:220px; padding:4px;'>
                 <div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;'>
                     <b style='font-size:15px; color:#0f172a;'>Sector {rid}</b>
                     <span style='background:{fill_col}; color:white; font-size:10px; font-weight:700; padding:2px 6px; border-radius:10px;'>
-                        {telemetry.severity if telemetry else 'UNKNOWN'}
+                        {t_sev}
                     </span>
                 </div>
                 <b>ML Risk Score:</b> <span style='color:{fill_col}; font-weight:700;'>{prob:.1%}</span><br>
                 <div style='width:100%; background:#e2e8f0; height:6px; border-radius:4px; margin:4px 0 8px 0;'>
                     <div style='width:{min(100, int(prob*100))}%; background:{fill_col}; height:6px; border-radius:4px;'></div>
                 </div>
-                🌡 Temp: <b>{telemetry.temperature:.1f} °C</b><br>
-                💧 Humidity: <b>{telemetry.relative_humidity:.0f} %</b><br>
-                🌬 Wind: <b>{telemetry.wind_speed*3.6:.1f} km/h</b> @ {telemetry.wind_direction:.0f}°<br>
-                🌧 Precipitation: <b>{telemetry.precipitation:.1f} mm</b>
+                🌡 Temp: <b>{t_temp} °C</b><br>
+                💧 Humidity: <b>{t_hum} %</b><br>
+                🌬 Wind: <b>{t_wind} km/h</b> @ {t_wdir}°<br>
+                🌧 Precipitation: <b>{t_precip} mm</b>
             </div>
             """
             
@@ -844,7 +889,11 @@ with tab_map:
                     fill_color="#dc2626"
                 ).add_to(m)
                 
-        st.components.v1.html(m._repr_html_(), height=550)
+        map_html = m.get_root().render()
+        if hasattr(st, "iframe"):
+            st.iframe(map_html, height=550)
+        else:
+            st.components.v1.html(map_html, height=550)
         
     with col_brief:
         st.markdown("#### 🚨 Tactical Assessment")
@@ -983,9 +1032,10 @@ with tab_chat:
         
     for role, msg in st.session_state.chat_history:
         if role == "user":
+            safe_msg = html.escape(str(msg))
             st.markdown(f"""
             <div class='chat-bubble-user'>
-                <b>👤 Commander:</b><br>{msg}
+                <b>👤 Commander:</b><br>{safe_msg}
             </div>
             """, unsafe_allow_html=True)
         else:
@@ -1053,7 +1103,7 @@ with tab_dispatches:
                 }
                 for d in agent_system.dispatcher.active_dispatches
             ])
-            st.dataframe(dispatch_df, use_container_width=True, hide_index=True)
+            st.dataframe(dispatch_df, width="stretch", hide_index=True)
         else:
             st.info("No active emergency dispatches. All squadrons standing by at Kelowna Airbase.")
             
@@ -1112,14 +1162,14 @@ with tab_ml:
     with col_p1:
         f1_plot = "results_opt/plots/model_f1_comparison.png"
         if os.path.exists(f1_plot):
-            st.image(f1_plot, caption="Model F1-Score Comparison (Stacking Winner: 0.904)", use_container_width=True)
+            st.image(f1_plot, caption="Model F1-Score Comparison (Stacking Winner: 0.904)", width="stretch")
         else:
             st.info("F1 plot generated during training.")
             
     with col_p2:
         roc_plot = "results_opt/plots/model_rocauc_comparison.png"
         if os.path.exists(roc_plot):
-            st.image(roc_plot, caption="Model ROC-AUC Score Comparison (Stacking Winner: 0.910)", use_container_width=True)
+            st.image(roc_plot, caption="Model ROC-AUC Score Comparison (Stacking Winner: 0.910)", width="stretch")
         else:
             st.info("ROC-AUC plot generated during training.")
             
@@ -1133,7 +1183,7 @@ with tab_ml:
         {"Model Architecture": "XGBoost (XGB)", "Type": "Gradient Boosting", "F1 Score": 0.753, "ROC-AUC": 0.887, "Status": "Level-0 Base Model"},
         {"Model Architecture": "Extra Trees (ET)", "Type": "Extremely Randomized Trees", "F1 Score": 0.752, "ROC-AUC": 0.881, "Status": "Level-0 Base Model"}
     ]
-    st.dataframe(pd.DataFrame(benchmark_data), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(benchmark_data), width="stretch", hide_index=True)
     
     st.markdown("""
     > **Key Insight for Evaluators:**  

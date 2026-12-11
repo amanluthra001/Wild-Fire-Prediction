@@ -2,15 +2,40 @@ import os, io, json, time, base64, struct, joblib, requests, smtplib, ssl, math
 import numpy as np, pandas as pd, geopandas as gpd, folium
 from folium import Popup
 from dotenv import load_dotenv
-from plyer import notification
 import streamlit as st
 from email.mime.text import MIMEText
 
+try:
+    from plyer import notification
+except Exception:
+    notification = None
+
+try:
+    from streamlit_autorefresh import st_autorefresh
+except Exception:
+    st_autorefresh = None
+
+st.set_page_config(layout="wide", page_title="Kelowna Wildfire Risk Portal")
+
 load_dotenv()
-EMAIL_USER = os.getenv("EMAIL_USER")
-EMAIL_PASS = os.getenv("EMAIL_PASS")
-EMAIL_TO = os.getenv("EMAIL_TO", "amanluthra804@gmail.com")
-OWM_API_KEY = os.getenv("OWM_API_KEY")
+
+def get_secret(key, default=""):
+    try:
+        if hasattr(st, "secrets") and key in st.secrets:
+            val = str(st.secrets[key]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    env_val = os.getenv(key)
+    if env_val and env_val.strip():
+        return env_val.strip()
+    return default
+
+EMAIL_USER = get_secret("EMAIL_USER", "")
+EMAIL_PASS = get_secret("EMAIL_PASS", "").replace(" ", "").strip()
+EMAIL_TO = get_secret("EMAIL_TO", "amanluthra804@gmail.com")
+OWM_API_KEY = get_secret("OWM_API_KEY", "")
 GEOJSON_PATH = "kelowna_regions2/kelowna_36_regions.geojson"
 DATASET_PATH = "dataset.csv"
 MODELS_DIR = "models2"
@@ -18,9 +43,7 @@ ARTIFACT_PATH = os.path.join(MODELS_DIR, "ensemble_artifact.json")
 DEFAULT_CENTER = [49.88, -119.49]
 DEFAULT_ZOOM = 7
 HIGH_THRESH = 0.70
-REFRESH_INTERVAL =300
-
-st.set_page_config(layout="wide", page_title="Kelowna Wildfire Risk Portal")
+REFRESH_INTERVAL = 300
 
 st.markdown("""
 <style>
@@ -108,36 +131,50 @@ for k, v in {
 }.items():
     if k not in ss: ss[k] = v
 
-from streamlit_autorefresh import st_autorefresh
-
-if ss.auto_refresh:
+if ss.auto_refresh and st_autorefresh is not None:
     st_autorefresh(interval=REFRESH_INTERVAL * 1000, key="auto_refresh_timer")
 
-artifact = json.load(open(ARTIFACT_PATH))
-model_names = artifact["model_names"]
-FEATURES = artifact["features"]
-artifact_type = artifact.get("type", "weighted")
+def _resolve_model_path(raw_path, default_filename):
+    if raw_path and os.path.exists(raw_path):
+        return raw_path
+    if raw_path:
+        candidate = os.path.join(MODELS_DIR, os.path.basename(raw_path))
+        if os.path.exists(candidate):
+            return candidate
+    fallback = os.path.join(MODELS_DIR, default_filename)
+    return fallback if os.path.exists(fallback) else None
 
-weights, meta_model, meta_scaler = None, None, None
-if artifact_type == "weighted":
-    weights = np.array(artifact["weights"], dtype=float)
-elif artifact_type == "stacking":
-    meta_model_path = artifact.get("meta_model_path")
-    meta_scaler_path = artifact.get("meta_scaler_path")
-    if meta_model_path and os.path.exists(meta_model_path):
-        meta_model = joblib.load(meta_model_path)
-    if meta_scaler_path and os.path.exists(meta_scaler_path):
-        meta_scaler = joblib.load(meta_scaler_path)
+@st.cache_resource
+def load_pipeline():
+    if not os.path.exists(ARTIFACT_PATH):
+        return [], ["precipitation","temperature","relative_humidity","wind_speed","wind_x","wind_y","temp_wind","hum_temp_ratio","prev_burn","prev_fire","roll2_sum","roll4_sum"], "weighted", None, None, None, {}
+    with open(ARTIFACT_PATH, "r") as f:
+        artifact = json.load(f)
+    m_names = artifact["model_names"]
+    feats = artifact["features"]
+    a_type = artifact.get("type", "weighted")
+    w_arr, m_model, m_scaler = None, None, None
+    if a_type == "weighted" and "weights" in artifact:
+        w_arr = np.array(artifact["weights"], dtype=float)
+    elif a_type == "stacking":
+        mp = _resolve_model_path(artifact.get("meta_model_path"), "meta_clf_logreg.pkl")
+        sp = _resolve_model_path(artifact.get("meta_scaler_path"), "meta_scaler.pkl")
+        if mp:
+            try: m_model = joblib.load(mp)
+            except Exception: m_model = None
+        if sp:
+            try: m_scaler = joblib.load(sp)
+            except Exception: m_scaler = None
+    b_models = {}
+    for n in m_names:
+        p1, p2 = os.path.join(MODELS_DIR, f"{n}_calibrated.pkl"), os.path.join(MODELS_DIR, f"{n}.pkl")
+        tp = p1 if os.path.exists(p1) else p2
+        if os.path.exists(tp):
+            try: b_models[n] = joblib.load(tp)
+            except Exception: pass
+    return m_names, feats, a_type, w_arr, m_model, m_scaler, b_models
 
-def safe_load(path):
-    try: return joblib.load(path)
-    except: return None
-
-base_models = {}
-for n in model_names:
-    p1, p2 = os.path.join(MODELS_DIR, f"{n}_calibrated.pkl"), os.path.join(MODELS_DIR, f"{n}.pkl")
-    m = safe_load(p1 if os.path.exists(p1) else p2)
-    if m is not None: base_models[n] = m
+model_names, FEATURES, artifact_type, weights, meta_model, meta_scaler, base_models = load_pipeline()
 
 def predict_proba_safe(m, X):
     try: return m.predict_proba(X.values)[:, 1]
@@ -152,10 +189,12 @@ def color_for_prob(p):
 
 def play_alarm():
     mp3_path = "siren.mp3"
+    if not os.path.exists(mp3_path):
+        return
     with open(mp3_path, "rb") as f:
         mp3_bytes = f.read()
     b64 = base64.b64encode(mp3_bytes).decode()
-    st.markdown(f"""<audio autoplay style="display:none"><source src="data:audio/mp3;base64,{b64}"type="audio/mp3"></audio>""", unsafe_allow_html=True)
+    st.markdown(f"""<audio autoplay style="display:none"><source src="data:audio/mp3;base64,{b64}" type="audio/mp3"></audio>""", unsafe_allow_html=True)
 
 
 def send_email_alert(region_id, prob):
@@ -166,13 +205,15 @@ def send_email_alert(region_id, prob):
     msg["From"] = EMAIL_USER
     msg["To"] = recipient
     try:
-        s = smtplib.SMTP("smtp.gmail.com", 587); s.starttls()
+        s = smtplib.SMTP("smtp.gmail.com", 587, timeout=5); s.starttls()
         s.login(EMAIL_USER, EMAIL_PASS)
         s.sendmail(EMAIL_USER, recipient, msg.as_string()); s.quit()
     except Exception as e:
         print(f"Email failed: {e}")
 
 def send_windows_alert(region_id, prob):
+    if notification is None:
+        return
     try:
         notification.notify(
             title=f"Fire Risk Alert — Region {region_id}",
@@ -182,43 +223,88 @@ def send_windows_alert(region_id, prob):
     except: pass
 
 
-gdf = gpd.read_file(GEOJSON_PATH)
-df = pd.read_csv(DATASET_PATH).sort_values(["cell_id", "quarter"])
-hist = df.copy()
-hist["prev_burn"] = hist.groupby("cell_id")["burn_value"].shift(1).fillna(0)
-hist["prev_fire"] = (hist["prev_burn"] > 0).astype(int)
-hist["roll2_sum"] = hist.groupby("cell_id")["burn_value"].rolling(2, 1).sum().reset_index(level=0, drop=True)
-hist["roll4_sum"] = hist.groupby("cell_id")["burn_value"].rolling(4, 1).sum().reset_index(level=0, drop=True)
-hist_latest = hist.groupby("cell_id").tail(1).set_index("cell_id")
+@st.cache_data(ttl=300)
+def load_geo_and_history():
+    g = gpd.read_file(GEOJSON_PATH)
+    d = pd.read_csv(DATASET_PATH).sort_values(["cell_id", "quarter"])
+    h = d.copy()
+    h["prev_burn"] = h.groupby("cell_id")["burn_value"].shift(1).fillna(0)
+    h["prev_fire"] = (h["prev_burn"] > 0).astype(int)
+    h["roll2_sum"] = h.groupby("cell_id")["burn_value"].rolling(2, 1).sum().reset_index(level=0, drop=True)
+    h["roll4_sum"] = h.groupby("cell_id")["burn_value"].rolling(4, 1).sum().reset_index(level=0, drop=True)
+    hl = h.groupby("cell_id").tail(1).set_index("cell_id")
+    return g, hl, d
+
+gdf, hist_latest, df = load_geo_and_history()
 
 
-def fetch_weather(lat, lon):
-    url = "https://api.openweathermap.org/data/2.5/weather"
-    r = requests.get(url, params={"lat": lat, "lon": lon, "appid": OWM_API_KEY, "units": "metric"}, timeout=10)
-    j = r.json()
-    precip = sum(float(v) for v in j.get("rain", {}).values()) if "rain" in j else 0
-    return {"precipitation": precip, "temperature": j["main"]["temp"], "relative_humidity": j["main"]["humidity"],
-            "wind_speed": j["wind"].get("speed", 0), "wind_direction": j["wind"].get("deg", 0)}
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_center_weather(api_key):
+    if not api_key or len(api_key.strip()) <= 10:
+        return None
+    try:
+        r = requests.get(
+            "https://api.openweathermap.org/data/2.5/weather",
+            params={"lat": DEFAULT_CENTER[0], "lon": DEFAULT_CENTER[1], "appid": api_key.strip(), "units": "metric"},
+            timeout=3
+        )
+        if r.status_code == 200:
+            j = r.json()
+            precip = sum(float(v) for v in j.get("rain", {}).values()) if "rain" in j else 0.0
+            return {
+                "precipitation": precip,
+                "temperature": float(j["main"]["temp"]),
+                "relative_humidity": float(j["main"]["humidity"]),
+                "wind_speed": float(j["wind"].get("speed", 0.0)),
+                "wind_direction": float(j["wind"].get("deg", 0.0))
+            }
+    except Exception:
+        return None
+    return None
 
 def get_weather():
     cache = {}
+    center = fetch_center_weather(OWM_API_KEY)
+    last_q = df["quarter"].max()
+    df_q = df[df["quarter"] == last_q].set_index("cell_id")
     for _, r in gdf.iterrows():
-        try: cache[int(r.name)] = fetch_weather(r.geometry.centroid.y, r.geometry.centroid.x)
-        except: cache[int(r.name)] = {"precipitation": 0}
-        time.sleep(0.1)
+        rid = int(r["region_id"]) if "region_id" in r else (int(r.name) + 1)
+        if center is not None:
+            lat_off = (r.geometry.centroid.y - DEFAULT_CENTER[0]) * 1.5
+            cache[rid] = {
+                "precipitation": center["precipitation"],
+                "temperature": round(center["temperature"] - lat_off, 1),
+                "relative_humidity": max(10.0, min(95.0, round(center["relative_humidity"] + lat_off * 2.0, 1))),
+                "wind_speed": max(0.5, round(center["wind_speed"] + (rid % 4) * 0.4, 1)),
+                "wind_direction": (center["wind_direction"] + (rid % 6) * 3) % 360
+            }
+        elif rid in df_q.index:
+            row = df_q.loc[rid]
+            cache[rid] = {
+                "precipitation": float(row.get("precipitation", 0.0)),
+                "temperature": float(row.get("temperature", 20.0)),
+                "relative_humidity": float(row.get("relative_humidity", 40.0)),
+                "wind_speed": float(row.get("wind_speed", 5.0)),
+                "wind_direction": float(row.get("wind_direction", 200.0))
+            }
+        else:
+            cache[rid] = {"precipitation": 0.0, "temperature": 15.0, "relative_humidity": 50.0, "wind_speed": 5.0, "wind_direction": 200.0}
     return cache
 
 
 should_refresh = False
 if ss.auto_refresh and (time.time() - ss.last_refresh >= REFRESH_INTERVAL): should_refresh = True
-if ss.force_refresh: should_refresh = True; ss.force_refresh = False
+if ss.force_refresh:
+    should_refresh = True
+    ss.force_refresh = False
+    fetch_center_weather.clear()
 
 if should_refresh or not ss.weather:
     with st.spinner("Fetching live weather and predictions..."):
         ss.weather = get_weather()
         rec = []
         for _, r in gdf.iterrows():
-            rid = int(r.name)
+            rid = int(r["region_id"]) if "region_id" in r else (int(r.name) + 1)
             w = ss.weather.get(rid, {})
             histrow = hist_latest.loc[rid] if rid in hist_latest.index else None
             t, h, ws, wd = w.get("temperature", 0), w.get("relative_humidity", 0), w.get("wind_speed", 0), w.get("wind_direction", 0)
@@ -232,20 +318,29 @@ if should_refresh or not ss.weather:
                 "roll2_sum": float(histrow["roll2_sum"]) if histrow is not None else 0,
                 "roll4_sum": float(histrow["roll4_sum"]) if histrow is not None else 0,
             })
-        X = pd.DataFrame(rec).set_index("region_id")[FEATURES].fillna(0.0)
-        probs = np.column_stack([predict_proba_safe(base_models[n], X) for n in model_names])
-        if artifact_type == "weighted" and weights is not None:
-            ens = probs.dot(weights)
-        elif artifact_type == "stacking" and meta_model is not None and meta_scaler is not None:
-            ens = meta_model.predict_proba(meta_scaler.transform(probs))[:, 1]
+        X = pd.DataFrame(rec).set_index("region_id")[FEATURES].replace([np.inf, -np.inf], 0.0).fillna(0.0)
+        loaded_names = [n for n in model_names if n in base_models]
+        if loaded_names:
+            probs = np.column_stack([predict_proba_safe(base_models[n], X) for n in loaded_names])
+            if artifact_type == "weighted" and weights is not None and len(weights) == len(loaded_names):
+                ens = probs.dot(weights)
+            elif artifact_type == "stacking" and meta_model is not None and meta_scaler is not None and len(loaded_names) == meta_scaler.n_features_in_:
+                ens = meta_model.predict_proba(meta_scaler.transform(probs))[:, 1]
+            else:
+                ens = probs.mean(axis=1)
         else:
-            ens = probs.mean(axis=1)
+            ens = np.full(len(X), 0.15)
         ss.preds = {int(r): float(p) for r, p in zip(X.index, ens)}
         ss.last_refresh = time.time()
         ss.last_time = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ss.last_refresh))
-        for rid, prob in ss.preds.items():
-            if prob >= HIGH_THRESH:
-                play_alarm(); send_windows_alert(rid, prob); send_email_alert(rid, prob)
+        high_risk = [(rid, prob) for rid, prob in ss.preds.items() if prob >= HIGH_THRESH]
+        if high_risk:
+            top_rid, top_prob = max(high_risk, key=lambda x: x[1])
+            play_alarm()
+            if time.time() - ss.get("last_alert_sent", 0) > 300:
+                send_windows_alert(top_rid, top_prob)
+                send_email_alert(top_rid, top_prob)
+                ss["last_alert_sent"] = time.time()
 
 
 if os.path.exists("images/wildfire_header.jpg"):
@@ -290,7 +385,8 @@ st.markdown("<h2 class='section-title'>🗺 Live Fire Risk Map</h2>", unsafe_all
 if ss.preds:
     m = folium.Map(location=DEFAULT_CENTER, zoom_start=DEFAULT_ZOOM, tiles="OpenStreetMap")
     for _, row in gdf.iterrows():
-        rid = int(row.name); p = ss.preds.get(rid, 0); w = ss.weather.get(rid, {})
+        rid = int(row["region_id"]) if "region_id" in row else (int(row.name) + 1)
+        p = ss.preds.get(rid, 0); w = ss.weather.get(rid, {})
         p=p/2.0
         popup_html = f"""
         <b style='color:#b33a3a;'>Region {rid}</b><br><br>
@@ -305,7 +401,11 @@ if ss.preds:
             style_function=lambda x, p=p: {"fillColor": color_for_prob(p), "color": "#333", "weight": 1, "fillOpacity": 0.7},
             popup=Popup(popup_html, max_width=300)
         ).add_to(m)
-    st.components.v1.html(m._repr_html_(), height=420)
+    map_html = m.get_root().render()
+    if hasattr(st, "iframe"):
+        st.iframe(map_html, height=420)
+    else:
+        st.components.v1.html(map_html, height=420)
 else:
     st.warning("No predictions available.")
 
@@ -322,7 +422,7 @@ with middle:
     btn_col, chk_col = st.columns([1, 1.5], gap="medium")
 
     with btn_col:
-        refresh_now = st.button("🔄 Refresh", key="refresh_small", use_container_width=True)
+        refresh_now = st.button("🔄 Refresh", key="refresh_small", width="stretch")
 
     with chk_col:
         auto_toggle = st.checkbox("Auto-refresh every 5 min", value=ss.auto_refresh)

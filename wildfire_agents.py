@@ -292,6 +292,7 @@ class AutonomousDispatcherAgent:
     def __init__(self):
         self.name = "Autonomous Dispatcher Agent"
         self.active_dispatches: List[ResourceAllocation] = []
+        self.manual_dispatches: List[ResourceAllocation] = []
         self.active_evacuations: List[EvacuationOrder] = []
         self.incident_log: List[AgentLogEntry] = []
         
@@ -481,6 +482,7 @@ class IncidentCommanderCopilot:
             eta_minutes=15,
             objective="Commander Directed Intercept"
         )
+        self.orchestrator.dispatcher.manual_dispatches.append(alloc)
         self.orchestrator.dispatcher.active_dispatches.append(alloc)
         self.orchestrator.dispatcher.incident_log.append(AgentLogEntry(
             timestamp=now,
@@ -614,6 +616,10 @@ class MultiAgentWildfireSystem:
             
             # 4. Autonomous Action & Dispatch
             self.dispatcher.dispatch_for_sector(a, spread)
+
+        # Preserve commander-directed manual dispatches across autonomous cycles
+        if self.dispatcher.manual_dispatches:
+            self.dispatcher.active_dispatches.extend(self.dispatcher.manual_dispatches)
             
         return {
             "cycle_timestamp": cycle_start,

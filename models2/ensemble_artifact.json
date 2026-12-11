@@ -21,6 +21,6 @@
     "roll4_sum"
   ],
   "threshold": 0.34284084509410745,
-  "meta_model_path": "C:\\Users\\AMAN LUTHRA\\OneDrive\\Desktop\\MajorProject -- I\\models2\\meta_clf_logreg.pkl",
-  "meta_scaler_path": "C:\\Users\\AMAN LUTHRA\\OneDrive\\Desktop\\MajorProject -- I\\models2\\meta_scaler.pkl"
+  "meta_model_path": "models2/meta_clf_logreg.pkl",
+  "meta_scaler_path": "models2/meta_scaler.pkl"
 }
